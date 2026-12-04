@@ -118,6 +118,16 @@ fn fail_inserts(core: &Core, table: &str) -> Result<()> {
     Ok(())
 }
 
+/// Makes recording one kind of event fail, so an operation fails at the write that records it.
+fn fail_event(core: &Core, kind: &str) -> Result<()> {
+    core.store.read().execute_batch(&format!(
+        "CREATE TRIGGER fail_{kind} BEFORE INSERT ON events
+         WHEN json_extract(NEW.data, '$.kind') = '{kind}'
+         BEGIN SELECT RAISE(ABORT, '{kind} unavailable'); END;"
+    ))?;
+    Ok(())
+}
+
 fn restore_inserts(core: &Core, table: &str) -> Result<()> {
     core.store
         .read()
@@ -1370,7 +1380,7 @@ async fn workspace_setup_is_validated_and_uncertain_on_failure() -> Result<()> {
                 "#!/bin/sh\ncat > input.json\nprintf '{\"path\":\"trees/review\",\"metadata\":{\"purpose\":\"review\"}}'\n",
             )?),
         ),
-        ("broken", Some("/bin/false".into())),
+        ("broken", Some(setup("broken", "#!/bin/sh\nexit 1\n")?)),
         (
             "garbled",
             Some(setup("garbled", "#!/bin/sh\nprintf 'not json'\n")?),
@@ -1716,5 +1726,34 @@ async fn failed_journal_writes_roll_back_each_operation() -> Result<()> {
     core.reconcile().await?;
     assert_eq!(harness.load(worker.id)?.state, AgentState::Unknown);
     assert_eq!(messages(core, lead)?.len(), 1);
+
+    // An agent operation whose outcome cannot be recorded fails after it reaches the runtime,
+    // and the agent keeps its recorded state.
+    let running = id(&core.spawn(None, Role::Worker, Spawn::default()).await?)?;
+    fail_event(core, "agent_launch_result")?;
+    assert!(
+        failure(core.spawn(None, Role::Worker, Spawn::default()).await)
+            .starts_with("agent_launch_result unavailable")
+    );
+    let launching = core.list::<Agent>(all())?;
+    assert!(
+        launching
+            .iter()
+            .any(|agent| agent.state == AgentState::Launching)
+    );
+    fail_event(core, "agent_stopped")?;
+    assert!(
+        failure(core.control(running, TerminalAction::Stop).await)
+            .starts_with("agent_stopped unavailable")
+    );
+    assert_eq!(harness.load(running)?.state, AgentState::Running);
+    let lost = harness.agent(Role::Worker, "herdr")?;
+    fail_event(core, "agent_retired")?;
+    let retirement = Retire {
+        id: lost.id,
+        reason: "Discarded".into(),
+    };
+    assert!(failure(core.retire(retirement).await).starts_with("agent_retired unavailable"));
+    assert_eq!(harness.load(lost.id)?.state, AgentState::Unknown);
     Ok(())
 }

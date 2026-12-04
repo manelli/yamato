@@ -154,8 +154,22 @@ fn validation_rejects_malformed_workflows() {
     ] {
         assert_eq!(invalid(text), message);
     }
+    // The last step waits for both earlier ones, the first of which unblocks only the second.
     let config: Config = toml::from_str(
-        "[[workflows.w.steps]]\nid = \"a\"\nobjective = \"Start\"\nprovider = \"claude\"\n[[workflows.w.steps]]\nid = \"b\"\nobjective = \"Finish\"\ndepends_on = [\"a\"]",
+        r#"
+        [[workflows.w.steps]]
+        id = "a"
+        objective = "Start"
+        provider = "claude"
+        [[workflows.w.steps]]
+        id = "b"
+        objective = "Review"
+        depends_on = ["a"]
+        [[workflows.w.steps]]
+        id = "c"
+        objective = "Finish"
+        depends_on = ["a", "b"]
+    "#,
     )
     .expect("configuration parses");
     assert!(config.validate().is_ok());

@@ -141,20 +141,11 @@ pub fn checked(program: &str, output: Output) -> Result<Vec<u8>> {
 }
 
 pub async fn version(program: &OsStr) -> Option<String> {
-    let output = run(
-        Command::new(program).arg("--version"),
-        Duration::from_secs(3),
-        None,
-    )
-    .await
-    .ok()?;
-    output.status.success().then(|| {
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(180)
-            .collect()
-    })
+    let mut command = Command::new(program);
+    let result = run(command.arg("--version"), Duration::from_secs(3), None).await;
+    // A program that cannot start and one that fails both have no version.
+    let output = result.ok().filter(|output| output.status.success())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let first = text.lines().next().unwrap_or("");
+    Some(first.chars().take(180).collect())
 }

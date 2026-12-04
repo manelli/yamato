@@ -116,6 +116,36 @@ fn malformed_records_are_reported_as_decoding_errors() -> Result<()> {
         .context("an incomplete record cannot be decoded")?;
     assert!(format!("{error:#}").contains("missing field"));
     assert!(list::<Objective>(&store.read(), None, 0, 10).is_err());
+
+    // Every query that lists rows reports a row it cannot decode.
+    let db = store.read();
+    let recipient = Id::new_v4();
+    db.execute_batch(&format!(
+        "INSERT INTO records (kind, id, data) VALUES
+             ('agent', 'a', '{{\"state\":\"running\"}}'),
+             ('workspace', 'w', '{{\"state\":\"preparing\"}}'),
+             ('check', 'c', '{{\"active\":true,\"next_poll\":0}}');
+         INSERT INTO messages (id, recipient, data) VALUES ('m', '{recipient}', '{{}}');
+         INSERT INTO events (id, data) VALUES ('e', '{{}}');"
+    ))?;
+    for (name, result) in [
+        ("tracked agents", tracked_agents(&db).map(drop)),
+        (
+            "interrupted workspaces",
+            interrupted_workspaces(&db).map(drop),
+        ),
+        ("due checks", due_checks(&db, 10).map(drop)),
+        ("inbox", inbox(&db, recipient, false, 0, 10).map(drop)),
+        ("events", events(&db, None, 0, 10).map(drop)),
+    ] {
+        let error = result
+            .err()
+            .with_context(|| format!("{name} should fail"))?;
+        assert!(
+            format!("{error:#}").contains("missing field"),
+            "{name}: {error:#}"
+        );
+    }
     Ok(())
 }
 

@@ -74,6 +74,6 @@ YAMATO_TEST_HERDR_CORE=/path/to/hc cargo test --locked --test e2e real_herdr_cor
 YAMATO_TEST_REX=/path/to/rex cargo test --locked --test e2e real_rex -- --ignored
 ```
 
-`scripts/coverage.sh` runs the default suite with LLVM coverage instrumentation, including the daemons and MCP bridges the end-to-end tests start. It needs the `llvm-tools-preview` rustup component, writes `target/coverage/lcov.info`, and fails unless every line of product code runs. CI runs it on Linux.
+`scripts/coverage.sh` runs the default suite with LLVM coverage instrumentation, including the daemons and MCP bridges the end-to-end tests start. It needs the `llvm-tools-preview` rustup component, writes `target/coverage/lcov.info`, and fails unless every line of product code runs. CI runs it on Linux with the Rust release named in `.github/workflows/ci.yml`; other releases can count lines differently, so run it with `RUSTUP_TOOLCHAIN` set to that release to match CI.
 
 The default suite uses isolated Unix sockets and fake runtime responses. It requires no agent sign-in or model calls. CI runs all three runtime tests on Linux. These tests launch inert fixtures in private servers.

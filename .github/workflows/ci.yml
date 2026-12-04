@@ -27,13 +27,15 @@ jobs:
     name: Coverage
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: stable
+      # Compiler releases differ in which lines they count as code, so the gate uses a fixed
+      # toolchain. Move it forward deliberately and fix any lines the new release reports.
+      RUSTUP_TOOLCHAIN: 1.100.1
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
       - name: Require every line of product code to run
         run: scripts/coverage.sh
 

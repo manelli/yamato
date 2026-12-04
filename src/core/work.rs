@@ -28,7 +28,7 @@ impl Core {
     pub fn create_objective(&self, actor: Option<Id>, args: NewObjective) -> Result<Objective> {
         check_text(&args.description, "objective description", 24_000)?;
         self.store.transaction(|db| {
-            let agent = actor.map(|id| store::get::<Agent>(db, id)).transpose()?;
+            let agent = store::referenced::<Agent>(db, actor)?;
             let project = args
                 .project
                 .or_else(|| agent.as_ref().and_then(|agent| agent.project.clone()));
@@ -77,9 +77,7 @@ impl Core {
                 );
                 objective.supervisor = Some(supervisor);
             } else if objective.supervisor.is_none() {
-                objective.supervisor = actor
-                    .map(|id| store::get::<Agent>(db, id))
-                    .transpose()?
+                objective.supervisor = store::referenced::<Agent>(db, actor)?
                     .filter(|agent| agent.role == Role::Supervisor)
                     .map(|agent| agent.id);
             }
@@ -248,10 +246,7 @@ impl Core {
                 Some(task.id),
                 json!({"result":args.result}),
             )?;
-            let parent = actor
-                .map(|id| store::get::<Agent>(db, id))
-                .transpose()?
-                .and_then(|agent| agent.parent);
+            let parent = store::referenced::<Agent>(db, actor)?.and_then(|agent| agent.parent);
             if let Some(recipient) = objective
                 .supervisor
                 .or(parent)

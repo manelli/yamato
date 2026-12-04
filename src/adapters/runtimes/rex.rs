@@ -43,10 +43,8 @@ pub(super) fn command(path: &Path, socket: Option<&Path>) -> Command {
 }
 
 pub(super) async fn version(path: &Path) -> Option<String> {
-    let value: Value = query(Command::new(path).args(["version", "--json"]))
-        .await
-        .ok()?;
-    value["rex_version"].as_str().map(str::to_owned)
+    let value: Result<Value> = query(Command::new(path).args(["version", "--json"])).await;
+    value.ok()?["rex_version"].as_str().map(str::to_owned)
 }
 
 pub(super) fn prepare_launch(command: &mut Command, name: &str, cwd: &Path) {

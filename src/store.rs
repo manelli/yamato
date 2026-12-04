@@ -165,6 +165,11 @@ pub fn get<T: Record>(db: &Connection, id: Id) -> Result<T> {
     find(db, id)?.with_context(|| format!("{} {id} does not exist", T::KIND))
 }
 
+/// Reads the record an optional reference points to. A reference to a missing record is an error.
+pub fn referenced<T: Record>(db: &Connection, id: Option<Id>) -> Result<Option<T>> {
+    id.map(|id| get(db, id)).transpose()
+}
+
 pub fn list<T: Record>(
     db: &Connection,
     scope: Option<Id>,

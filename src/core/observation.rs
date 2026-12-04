@@ -27,9 +27,7 @@ impl Core {
             (1..=300).contains(&timeout),
             "check timeout must be 1–300 seconds"
         );
-        let agent = actor
-            .map(|id| store::get::<Agent>(&self.store.read(), id))
-            .transpose()?;
+        let agent = store::referenced::<Agent>(&self.store.read(), actor)?;
         let cwd = agent
             .as_ref()
             .map(|agent| &agent.cwd)
@@ -127,9 +125,9 @@ impl Core {
                     // A sample that panicked is recorded as a failure of its check.
                     let task = result.as_ref().map_or_else(JoinError::id, |(task, _)| *task);
                     let sample = result.map_err(anyhow::Error::from).and_then(|(_, sample)| sample);
-                    if let Some(id) = running.remove(&task) {
-                        log_failure(self.record_sample(id, sample), &format!("recording check {id}"));
-                    }
+                    // Every spawned sample is tracked, so its check is always known.
+                    let Some(id) = running.remove(&task) else { continue };
+                    log_failure(self.record_sample(id, sample), &format!("recording check {id}"));
                 }
             }
         }
@@ -200,10 +198,7 @@ impl Core {
                 return Ok(false);
             };
             let supervisor = if check.recipient.is_none() {
-                check
-                    .objective
-                    .map(|id| store::get::<Objective>(db, id))
-                    .transpose()?
+                store::referenced::<Objective>(db, check.objective)?
                     .and_then(|objective| objective.supervisor)
             } else {
                 None

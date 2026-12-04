@@ -334,6 +334,29 @@ async fn providers_describe_installation_and_version() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn runtimes_whose_version_command_fails_are_unavailable() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let broken = script(&directory.path().join("broken"), "#!/bin/sh\nexit 1\n")?;
+    let harness = Harness::with("herdr", |config| {
+        config.runtime.herdr = Some(broken.clone());
+        config.runtime.tmux = Some(broken.clone());
+        config.runtime.rex = Some(broken.clone());
+    })?;
+    for id in ["herdr", "tmux", "rex"] {
+        let described = runtime(&harness, id)?.describe().await;
+        assert_eq!(
+            (
+                described["installed"].clone(),
+                described["available"].clone()
+            ),
+            (json!(true), json!(false)),
+            "{id}"
+        );
+    }
+    Ok(())
+}
+
 fn runtime(harness: &Harness, id: &str) -> Result<Runtime> {
     runtime_in(&harness.core.config, &harness.state, id)
 }

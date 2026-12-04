@@ -114,13 +114,9 @@ pub(super) fn discover() -> Option<PathBuf> {
 }
 
 pub(super) async fn version(path: &Path) -> Option<String> {
-    let result = run(Command::new(path).arg("-V"), Duration::from_secs(3), None)
-        .await
-        .ok()?;
-    result
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned())
+    let result = run(Command::new(path).arg("-V"), Duration::from_secs(3), None).await;
+    let output = result.ok().filter(|output| output.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 pub(super) fn clear_terminal_context(command: &mut Command) {

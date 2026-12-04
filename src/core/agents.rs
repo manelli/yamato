@@ -110,9 +110,7 @@ impl Core {
                 check_text(value, field, max)?;
             }
         }
-        let parent = actor
-            .map(|id| store::get::<Agent>(&self.store.read(), id))
-            .transpose()?;
+        let parent = store::referenced::<Agent>(&self.store.read(), actor)?;
         let provider = self.provider(args.provider.as_deref().or_else(|| {
             parent.as_ref().map(|agent| agent.provider.as_str()).or(self
                 .config
@@ -135,13 +133,13 @@ impl Core {
         let (mut agent, program) = self.store.transaction(|db| {
             let objective = scope(db, args.objective, args.task)?
                 .or_else(|| parent.as_ref().and_then(|agent| agent.objective));
-            let objective_row = objective.map(|id| store::get::<Objective>(db, id)).transpose()?;
+            let objective_row = store::referenced::<Objective>(db, objective)?;
             if let Some(objective) = &objective_row {
                 ensure!(!objective.state.closed(), "objective is closed");
             }
             let project = args.project.clone().or_else(|| objective_row.and_then(|objective| objective.project))
                 .or_else(|| parent.as_ref().and_then(|agent| agent.project.clone()));
-            let workspace = args.workspace.map(|id| store::get::<Workspace>(db, id)).transpose()?;
+            let workspace = store::referenced::<Workspace>(db, args.workspace)?;
             let project = project.or_else(|| workspace.as_ref().map(|workspace| workspace.project.clone()));
             let settings = project.as_ref().map(|name| self.config.projects.get(name).with_context(|| format!("unknown project {name}"))).transpose()?;
             // An explicit workspace or working directory takes precedence over inherited defaults.
@@ -302,10 +300,7 @@ impl Core {
             }
             record_agent(db, &agent, "agent_resume_requested")
         })?;
-        let parent = agent
-            .parent
-            .map(|id| store::get::<Agent>(&self.store.read(), id))
-            .transpose()?;
+        let parent = store::referenced::<Agent>(&self.store.read(), agent.parent)?;
         let parent_ref = parent_terminal(&runtime, parent.as_ref()).await;
         self.launch(&runtime, &mut agent, program, parent_ref.as_deref())
             .await
@@ -534,10 +529,7 @@ fn record_agent(db: &Connection, agent: &Agent, kind: &str) -> Result<Event> {
 
 /// Queues a runtime observation for the agent's parent, or else its objective's supervisor.
 fn notify_responsible(db: &Connection, agent: &Agent, event: &Event) -> Result<()> {
-    let supervisor = agent
-        .objective
-        .map(|id| store::get::<Objective>(db, id))
-        .transpose()?
+    let supervisor = store::referenced::<Objective>(db, agent.objective)?
         .and_then(|objective| objective.supervisor);
     if let Some(recipient) = agent
         .parent
