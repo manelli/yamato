@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::adapters::{executable, installed};
+use crate::adapters::installed;
 
 use super::{Session, TerminalAction, execute};
 
@@ -16,12 +16,16 @@ pub(super) fn discover() -> Option<PathBuf> {
     installed(ID).or_else(bundled_executable)
 }
 
+/// The macOS app bundles the command-line client.
+#[cfg(target_os = "macos")]
 fn bundled_executable() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return executable(Path::new(
-            "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
-        ));
-    }
+    crate::adapters::executable(Path::new(
+        "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bundled_executable() -> Option<PathBuf> {
     None
 }
 

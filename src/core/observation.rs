@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::{
     domain::{Agent, Check, CheckObservation, Event, Id, Objective, now},
@@ -10,7 +10,7 @@ use crate::{
     tools::NewCheck,
 };
 
-use super::{Core, check_text, event_message, queue};
+use super::{Core, check_text, event_message, log_failure, queue};
 
 const MAX_CONCURRENT_CHECKS: u32 = 4;
 
@@ -28,7 +28,7 @@ impl Core {
             "check timeout must be 1–300 seconds"
         );
         let agent = actor
-            .map(|id| store::get::<Agent>(&*self.store.read()?, id))
+            .map(|id| store::get::<Agent>(&self.store.read(), id))
             .transpose()?;
         let cwd = agent
             .as_ref()
@@ -87,7 +87,7 @@ impl Core {
     }
 
     pub fn get_check(&self, id: Id) -> Result<Check> {
-        store::get(&*self.store.read()?, id)
+        store::get(&self.store.read(), id)
     }
 
     pub fn stop_check(&self, id: Id) -> Result<Check> {
@@ -113,28 +113,22 @@ impl Core {
         loop {
             tokio::select! {
                 _ = timer.tick(), if requests.len() < MAX_CONCURRENT_CHECKS as usize => {
-                    match self.store.read().and_then(|db| store::due_checks(&db, MAX_CONCURRENT_CHECKS)) {
-                        Ok(due) => {
-                            for check in due {
-                                if running.values().any(|id| *id == check.id) { continue; }
-                                let id = check.id;
-                                let task = requests.spawn(async move { observe::sample(&check).await });
-                                running.insert(task.id(), id);
-                                if requests.len() == MAX_CONCURRENT_CHECKS as usize { break; }
-                            }
-                        }
-                        Err(error) => tracing::warn!(%error, "check scheduling failed"),
+                    let due = store::due_checks(&self.store.read(), MAX_CONCURRENT_CHECKS);
+                    for check in log_failure(due, "check scheduling").into_iter().flatten() {
+                        // A check stays due until its running sample is recorded.
+                        if running.values().any(|id| *id == check.id) { continue; }
+                        let id = check.id;
+                        let task = requests.spawn(async move { observe::sample(&check).await });
+                        running.insert(task.id(), id);
+                        if requests.len() == MAX_CONCURRENT_CHECKS as usize { break; }
                     }
                 }
                 Some(result) = requests.join_next_with_id() => {
-                    let (task, sample) = match result {
-                        Ok(output) => output,
-                        Err(error) => (error.id(), Err(error.into())),
-                    };
-                    if let Some(id) = running.remove(&task)
-                        && let Err(error) = self.record_sample(id, sample)
-                    {
-                        tracing::warn!(check = %id, %error, "could not record check result");
+                    // A sample that panicked is recorded as a failure of its check.
+                    let task = result.as_ref().map_or_else(JoinError::id, |(task, _)| *task);
+                    let sample = result.map_err(anyhow::Error::from).and_then(|(_, sample)| sample);
+                    if let Some(id) = running.remove(&task) {
+                        log_failure(self.record_sample(id, sample), &format!("recording check {id}"));
                     }
                 }
             }
@@ -186,11 +180,11 @@ impl Core {
                             "application",
                             "check_failed",
                             None,
-                            json!({"error":error.to_string()}),
+                            json!({"error":format!("{error:#}")}),
                         ));
                     }
                     check.failures = check.failures.saturating_add(1);
-                    check.last_error = Some(error.to_string());
+                    check.last_error = Some(format!("{error:#}"));
                     let backoff = check
                         .interval_seconds
                         .saturating_mul(1 << check.failures.min(8))
@@ -246,86 +240,4 @@ fn check_event(
 }
 
 #[cfg(test)]
-mod tests {
-    use anyhow::Result;
-    use serde_json::{Value, json};
-
-    use crate::{
-        config::Config,
-        domain::{CheckCommand, CheckFormat},
-        store::{self, Store},
-        tools::NewCheck,
-    };
-
-    use super::Core;
-
-    #[test]
-    fn failed_checks_preserve_the_snapshot_and_retry_without_repeating_notifications() -> Result<()>
-    {
-        let state = tempfile::tempdir()?;
-        let service = Core::new(
-            Config::default(),
-            Store::memory()?,
-            state.path().into(),
-            "/yamato".into(),
-        );
-        let check = service.register_check(
-            None,
-            NewCheck {
-                request_id: None,
-                name: "Fixture".into(),
-                command: CheckCommand {
-                    program: "/bin/echo".into(),
-                    args: vec!["null".into()],
-                    cwd: None,
-                    format: CheckFormat::Json,
-                },
-                interval_seconds: Some(10),
-                timeout_seconds: None,
-                objective: None,
-                recipient: None,
-            },
-        )?;
-        let id = check.id;
-        service.record_sample(id, Ok(Value::Null))?;
-        service.record_sample(id, Ok(Value::Null))?;
-        service.record_sample(id, Err(anyhow::anyhow!("read failed")))?;
-        let failed = service.get_check(id)?;
-        assert_eq!(failed.observation.unwrap().value, Value::Null);
-        assert_eq!(failed.failures, 1);
-        service.record_sample(id, Err(anyhow::anyhow!("read failed again")))?;
-        let failed_again = service.get_check(id)?;
-        assert!(failed_again.next_poll > failed.next_poll);
-
-        service.record_sample(id, Ok(json!({"state":"ready"})))?;
-        let recovered = service.get_check(id)?;
-        assert!(recovered.last_error.is_none());
-        assert_eq!(recovered.failures, 0);
-        service.stop_check(id)?;
-        service.record_sample(id, Ok(json!({"state":"late result"})))?;
-        assert_eq!(
-            service.get_check(id)?.observation.unwrap().value["state"],
-            "ready"
-        );
-        assert!(store::due_checks(&*service.store.read()?, 4)?.is_empty());
-
-        let journal = store::events(&*service.store.read()?, None, 0, 100)?;
-        assert_eq!(
-            journal["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|event| event["kind"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            [
-                "check_registered",
-                "check_observed",
-                "check_failed",
-                "check_recovered",
-                "check_changed",
-                "check_stopped"
-            ]
-        );
-        Ok(())
-    }
-}
+mod tests;

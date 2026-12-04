@@ -56,6 +56,9 @@ pub struct Agent {
     pub runtime_ref: Option<String>,
     pub provider_ref: Option<String>,
     pub detail: Option<String>,
+    /// Whether this launch's uncertain state was already reported to its parent or supervisor.
+    #[serde(default)]
+    pub reported_unknown: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    adapters::runtimes::TerminalAction,
     core::Core,
     domain::{CheckCommand, Id, PlanDecision, WorkState},
 };
@@ -213,14 +214,14 @@ orchestration_tools! {
         |core, actor, args| core.spawn(actor, crate::domain::Role::Worker, args).await;
     "resume_agent", Resume, "Resume an exited or stopped agent using its exact native provider session identifier. Uncertain launches are reconciled first." =>
         |core, actor, args| core.resume(actor, args).await;
-    "stop_agent", ById, "Stop a managed agent terminal after confirming its launch identity." =>
-        |core, _actor, args| core.control(args.id, "stop", 0).await;
+    "stop_agent", ById, "Stop a managed agent terminal, live or exited, after confirming its launch identity." =>
+        |core, _actor, args| core.control(args.id, TerminalAction::Stop).await;
     "retire_agent", Retire, "After investigating an unknown launch, stop tracking it and release its worker slot. This records the decision without terminating a terminal." =>
         |core, _actor, args| core.retire(args).await;
     "interrupt_agent", ById, "Send an explicit interruption to a managed live terminal." =>
-        |core, _actor, args| core.control(args.id, "interrupt", 0).await;
+        |core, _actor, args| core.control(args.id, TerminalAction::Interrupt).await;
     "get_agent_output", Output, "Read recent untrusted visible terminal text on demand." =>
-        |core, _actor, args| core.control(args.id, "output", args.lines.unwrap_or(60).clamp(1, 200)).await;
+        |core, _actor, args| core.control(args.id, TerminalAction::Capture(args.lines.unwrap_or(60).clamp(1, 200))).await;
     "create_objective", NewObjective, "Record the human's objective and optional configured project." =>
         |core, actor, args| core.create_objective(actor, args);
     "update_objective", UpdateObjective, "Record objective state or assessment, or explicitly transfer coordination to another supervisor." =>
@@ -260,3 +261,6 @@ orchestration_tools! {
     "list_checks", Query, "List scheduled and stopped checks, optionally scoped to an objective." =>
         |core, _actor, args| core.list::<crate::domain::Check>(args);
 }
+
+#[cfg(test)]
+mod tests;

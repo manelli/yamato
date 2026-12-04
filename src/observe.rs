@@ -5,7 +5,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::{
-    adapters::{executable, run},
+    adapters::{checked, executable, run},
     domain::{Check, CheckCommand, CheckFormat},
 };
 
@@ -58,23 +58,20 @@ pub async fn sample(check: &Check) -> Result<Value> {
         .context("check has no recorded working directory")?;
     let mut command = Command::new(&spec.program);
     command.current_dir(cwd).args(&spec.args);
-    let result = run(
+    let output = run(
         &mut command,
         Duration::from_secs(check.timeout_seconds),
         None,
     )
     .await?;
+    // A failed check reports the first line of its stderr as a diagnostic.
+    let stdout = checked("check process", output)?;
     ensure!(
-        result.status.success(),
-        "check process returned {}",
-        result.status
-    );
-    ensure!(
-        result.stdout.len() <= MAX_OUTPUT,
+        stdout.len() <= MAX_OUTPUT,
         "check output exceeds {MAX_OUTPUT} bytes"
     );
     match spec.format {
-        CheckFormat::Json => serde_json::from_slice(&result.stdout).map_err(|error| {
+        CheckFormat::Json => serde_json::from_slice(&stdout).map_err(|error| {
             anyhow::anyhow!(
                 "check did not return a JSON value at line {}, column {}",
                 error.line(),
@@ -82,9 +79,11 @@ pub async fn sample(check: &Check) -> Result<Value> {
             )
         }),
         CheckFormat::Text => {
-            let stdout =
-                std::str::from_utf8(&result.stdout).context("check output is not valid UTF-8")?;
+            let stdout = std::str::from_utf8(&stdout).context("check output is not valid UTF-8")?;
             Ok(Value::String(stdout.trim_end_matches(['\r', '\n']).into()))
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

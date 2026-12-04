@@ -77,6 +77,8 @@ pub struct Limits {
     pub max_workers: Option<usize>,
     pub reconcile_seconds: u64,
     pub workspace_timeout_seconds: u64,
+    /// Days to keep acknowledged messages and events.
+    pub retention_days: u64,
 }
 
 impl Default for Limits {
@@ -85,6 +87,7 @@ impl Default for Limits {
             max_workers: None,
             reconcile_seconds: 5,
             workspace_timeout_seconds: 120,
+            retention_days: 30,
         }
     }
 }
@@ -101,25 +104,29 @@ fn user_directory(variable: &str, fallback: &str) -> Result<PathBuf> {
 }
 
 impl Config {
+    /// Loads the file named on the command line, or else the user's file when it exists.
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
-        let file = match explicit {
-            Some(path) => path.to_owned(),
-            None => user_directory("XDG_CONFIG_HOME", ".config")?.join("yamato/config.toml"),
-        };
-        let contents = match fs::read_to_string(&file) {
+        match explicit {
+            Some(file) => Self::read(file, true),
+            None => {
+                let file = user_directory("XDG_CONFIG_HOME", ".config")?.join("yamato/config.toml");
+                Self::read(&file, false)
+            }
+        }
+    }
+
+    fn read(file: &Path, required: bool) -> Result<Self> {
+        let contents = match fs::read_to_string(file) {
             Ok(contents) => contents,
-            Err(error) if explicit.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
             Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
         };
         let mut config: Self =
             toml::from_str(&contents).with_context(|| format!("parsing {}", file.display()))?;
-        let base = fs::canonicalize(
-            file.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
+        let directory = file.parent().filter(|p| !p.as_os_str().is_empty());
+        let base = fs::canonicalize(directory.unwrap_or(Path::new(".")))?;
         for project in config.projects.values_mut() {
             project.path = resolve(&base, &project.path)?;
             if let Some(path) = &mut project.workspace_setup {
@@ -160,6 +167,10 @@ impl Config {
             self.limits.max_workers != Some(0),
             "limits.max_workers must be positive"
         );
+        ensure!(
+            (1..=3650).contains(&self.limits.retention_days),
+            "limits.retention_days must be 1–3650"
+        );
         for provider in self.providers.keys().chain(self.supervisor.provider.iter()) {
             ensure!(
                 providers::is_supported(provider),
@@ -176,6 +187,13 @@ impl Config {
                     !step.id.trim().is_empty() && !step.objective.trim().is_empty(),
                     "workflow {name} has a step with an empty id or objective"
                 );
+                if let Some(provider) = &step.provider {
+                    ensure!(
+                        providers::is_supported(provider),
+                        "workflow {name} step {} uses unknown agent provider {provider}",
+                        step.id
+                    );
+                }
                 ensure!(
                     steps.insert(&step.id, &step.depends_on).is_none(),
                     "workflow {name} repeats step {}",
@@ -240,45 +258,4 @@ fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_rejects_cycles_and_resolves_relative_paths() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let file = directory.path().join("yamato.toml");
-        fs::write(
-            &file,
-            r#"
-            [[workflows.example.steps]]
-            id = "first"
-            objective = "Start"
-            depends_on = ["second"]
-            [[workflows.example.steps]]
-            id = "second"
-            objective = "Finish"
-            depends_on = ["first"]
-        "#,
-        )?;
-        let error = Config::load(Some(&file))
-            .err()
-            .context("configuration should reject the cycle")?;
-        assert!(format!("{error:#}").contains("cycle"));
-        fs::write(
-            &file,
-            r#"
-            [projects.example]
-            path = "project"
-            workspace_setup = "bin/setup"
-        "#,
-        )?;
-        let config = Config::load(Some(&file))?;
-        let base = fs::canonicalize(directory.path())?;
-        assert_eq!(config.projects["example"].path, base.join("project"));
-        assert_eq!(
-            config.projects["example"].workspace_setup,
-            Some(base.join("bin/setup"))
-        );
-        Ok(())
-    }
-}
+mod tests;

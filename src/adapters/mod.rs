@@ -5,6 +5,7 @@ use std::{
     env,
     ffi::OsStr,
     fs,
+    io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
@@ -12,11 +13,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     time::timeout,
 };
+
+#[cfg(test)]
+mod tests;
 
 pub fn executable(path: &Path) -> Option<PathBuf> {
     let usable = |path: &Path| {
@@ -46,6 +51,8 @@ fn absolute(path: &Path) -> Option<PathBuf> {
     std::path::absolute(path).ok()
 }
 
+/// Runs a short-lived subprocess in its own process group. A timeout kills the whole group so
+/// helpers started by the program cannot outlive the call.
 pub async fn run(
     command: &mut Command,
     within: Duration,
@@ -54,6 +61,7 @@ pub async fn run(
     let program = PathBuf::from(command.as_std().get_program());
     command
         .kill_on_drop(true)
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.stdin(if input.is_some() {
@@ -64,6 +72,7 @@ pub async fn run(
     let mut child = command
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?;
+    let group = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?));
     let input_pipe = child.stdin.take();
     let stdout = child.stdout.take().context("missing stdout pipe")?;
     let stderr = child.stderr.take().context("missing stderr pipe")?;
@@ -71,9 +80,9 @@ pub async fn run(
         let send = async {
             if let (Some(data), Some(mut pipe)) = (input, input_pipe)
                 && let Err(error) = pipe.write_all(&data).await
-                && error.kind() != std::io::ErrorKind::BrokenPipe
             {
-                return Err(error.into());
+                // A program may exit without reading all of its input.
+                ensure!(error.kind() == ErrorKind::BrokenPipe, error);
             }
             Ok(())
         };
@@ -89,13 +98,16 @@ pub async fn run(
             stderr,
         })
     };
-    timeout(within, collect).await.with_context(|| {
-        format!(
+    let Ok(output) = timeout(within, collect).await else {
+        // The group may already be gone; the direct child is also killed on drop.
+        let _ = group.map(|group| kill_process_group(group, Signal::KILL));
+        bail!(
             "{} timed out after {}s",
             program.display(),
-            within.as_secs()
-        )
-    })?
+            within.as_secs_f32()
+        );
+    };
+    output
 }
 
 async fn bounded(reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {

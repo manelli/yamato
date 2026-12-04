@@ -967,6 +967,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rusqlite",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

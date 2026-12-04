@@ -7,6 +7,8 @@ mod domain;
 mod mcp;
 mod observe;
 mod store;
+#[cfg(test)]
+mod testing;
 mod tools;
 mod transport;
 
@@ -99,9 +101,14 @@ async fn main() -> Result<()> {
             let mut data = core::Core::describe_capabilities(&config, &state).await;
             data["daemon"] = match transport::request(&state, &Request::Ping).await {
                 Ok(status) => status,
-                Err(error) => json!({"ready":false,"detail":error.to_string()}),
+                Err(error) => json!({"ready":false,"detail":format!("{error:#}")}),
             };
-            print(&data)
+            print(&data)?;
+            ensure!(
+                data["daemon"]["ready"] == true,
+                "the daemon is not reachable"
+            );
+            Ok(())
         }
         Action::StartSupervisor {
             project,
@@ -183,8 +190,6 @@ fn attach_terminal(value: &Value) -> Result<()> {
     }
     let args: Vec<String> = serde_json::from_value(value["attach"].clone())
         .context("agent has no native terminal attachment")?;
-    let Some((executable, arguments)) = args.split_first() else {
-        bail!("invalid native attachment");
-    };
+    let (executable, arguments) = args.split_first().context("invalid native attachment")?;
     adapters::runtimes::attach_client(executable, arguments)
 }

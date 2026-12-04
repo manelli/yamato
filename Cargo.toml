@@ -9,6 +9,7 @@ description = "Self-hosted coordination for existing agent CLIs"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+rustix = { version = "1.1", features = ["process"] }
 schemars = { version = "1", features = ["uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

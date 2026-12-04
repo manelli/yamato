@@ -8,15 +8,17 @@ Install with Rust 1.100 or newer and a C compiler for bundled SQLite. Have one s
 
 ```sh
 cargo install --path . --locked
-yamato doctor
 yamato daemon
 ```
 
 In a second terminal, from your working directory, run:
 
 ```sh
+yamato doctor
 yamato start-supervisor --attach
 ```
+
+`yamato doctor` lists the providers and runtimes it found and exits with an error while the daemon does not answer.
 
 For example, ask the supervisor to have two workers investigate a flaky test and exchange findings. Approve or adjust its proposal in that conversation. You can close the terminal client and reconnect by running `yamato call list_agents` followed by `yamato attach <agent-id>` on the same host.
 
@@ -71,5 +73,7 @@ cargo test --locked --test e2e real_tmux -- --ignored
 YAMATO_TEST_HERDR_CORE=/path/to/hc cargo test --locked --test e2e real_herdr_core -- --ignored
 YAMATO_TEST_REX=/path/to/rex cargo test --locked --test e2e real_rex -- --ignored
 ```
+
+`scripts/coverage.sh` runs the default suite with LLVM coverage instrumentation, including the daemons and MCP bridges the end-to-end tests start. It needs the `llvm-tools-preview` rustup component, writes `target/coverage/lcov.info`, and fails unless every line of product code runs. CI runs it on Linux.
 
 The default suite uses isolated Unix sockets and fake runtime responses. It requires no agent sign-in or model calls. CI runs all three runtime tests on Linux. These tests launch inert fixtures in private servers.

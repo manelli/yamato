@@ -1,4 +1,6 @@
 use std::{
+    io::ErrorKind,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -51,6 +53,50 @@ impl Tmux {
         Ok(())
     }
 
+    /// yamato owns this socket, so an absent or refused server means no session on it can be live.
+    fn server_running(&self) -> bool {
+        !matches!(
+            UnixStream::connect(&self.socket),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+        )
+    }
+
+    pub(super) async fn inspect(
+        &self,
+        mut command: Command,
+        session_name: String,
+    ) -> Result<Session> {
+        if !self.server_running() {
+            return Ok(Session::Gone);
+        }
+        // tmux 3.4 replaces tabs in format output.
+        command.args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}|#{window_index}|#{pane_index}|#{pane_dead}|#{pane_dead_status}",
+        ]);
+        let bytes = execute(ID, &mut command).await?;
+        for line in std::str::from_utf8(&bytes)?.lines() {
+            let fields: Vec<_> = line.split('|').collect();
+            if let [session, "0", "0", dead, code] = fields.as_slice()
+                && *session == session_name
+            {
+                return match *dead {
+                    "0" => Ok(Session::Live {
+                        reference: session_name,
+                    }),
+                    "1" => Ok(Session::Exited {
+                        reference: session_name,
+                        exit_code: code.parse().ok(),
+                    }),
+                    _ => bail!("invalid tmux pane state"),
+                };
+            }
+        }
+        Ok(Session::Missing)
+    }
+
     pub(super) fn attach(&self, program: String, reference: &str) -> Vec<String> {
         vec![
             program,
@@ -79,35 +125,6 @@ pub(super) async fn version(path: &Path) -> Option<String> {
 
 pub(super) fn clear_terminal_context(command: &mut Command) {
     command.env_remove(CLIENT_CONTEXT).env_remove("TMUX_PANE");
-}
-
-pub(super) async fn inspect(mut command: Command, session_name: String) -> Result<Session> {
-    // tmux 3.4 replaces tabs in format output.
-    command.args([
-        "list-panes",
-        "-a",
-        "-F",
-        "#{session_name}|#{pane_index}|#{pane_dead}|#{pane_dead_status}",
-    ]);
-    let bytes = execute(ID, &mut command).await?;
-    for line in std::str::from_utf8(&bytes)?.lines() {
-        let fields: Vec<_> = line.split('|').collect();
-        if let [session, "0", dead, code] = fields.as_slice()
-            && *session == session_name
-        {
-            return match *dead {
-                "0" => Ok(Session::Live {
-                    reference: session_name,
-                }),
-                "1" => Ok(Session::Exited {
-                    reference: session_name,
-                    exit_code: code.parse().ok(),
-                }),
-                _ => bail!("invalid tmux pane state"),
-            };
-        }
-    }
-    Ok(Session::Missing)
 }
 
 pub(super) fn prepare_action(command: &mut Command, reference: &str, action: TerminalAction) {

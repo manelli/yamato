@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 
 use crate::{
     adapters::{providers, runtimes},
@@ -20,6 +20,10 @@ use crate::{
     tools::{Acknowledge, EventQuery, Inbox, Query, Send},
 };
 
+/// How many inbox reads may wait at once. Each wait holds a daemon connection, so the rest of
+/// the connection limit stays available to other calls.
+pub const MAX_INBOX_WAITERS: usize = 128;
+
 pub struct Core {
     pub config: Config,
     pub store: Store,
@@ -27,6 +31,7 @@ pub struct Core {
     binary: PathBuf,
     lifecycle: Mutex<()>,
     inbox_changed: watch::Sender<()>,
+    inbox_waiters: Semaphore,
 }
 
 impl Core {
@@ -38,6 +43,7 @@ impl Core {
             binary,
             lifecycle: Mutex::new(()),
             inbox_changed: watch::channel(()).0,
+            inbox_waiters: Semaphore::new(MAX_INBOX_WAITERS),
         }
     }
 
@@ -64,14 +70,14 @@ impl Core {
 
     pub fn validate_actor(&self, actor: Option<Id>) -> Result<()> {
         if let Some(actor) = actor {
-            store::get::<Agent>(&*self.store.read()?, actor)?;
+            store::get::<Agent>(&self.store.read(), actor)?;
         }
         Ok(())
     }
 
     pub fn list<T: Record>(&self, query: Query) -> Result<Vec<T>> {
         store::list(
-            &*self.store.read()?,
+            &self.store.read(),
             query.objective,
             query.offset,
             page_size(query.limit),
@@ -80,7 +86,7 @@ impl Core {
 
     pub fn events(&self, query: EventQuery) -> Result<Value> {
         store::events(
-            &*self.store.read()?,
+            &self.store.read(),
             query.objective,
             query.after.max(0),
             page_size(query.limit),
@@ -127,7 +133,7 @@ impl Core {
         let after = args.after.max(0);
         let limit = page_size(args.limit);
         let read = || {
-            let db = self.store.read()?;
+            let db = self.store.read();
             store::get::<Agent>(&db, recipient)?;
             store::inbox(&db, recipient, args.history, after, limit)
         };
@@ -142,12 +148,21 @@ impl Core {
                 change.changed().await?;
             }
         };
-        match args.wait_seconds.unwrap_or(0).min(20) {
-            0 => read(),
-            seconds => tokio::time::timeout(Duration::from_secs(seconds), wait)
+        let seconds = args.wait_seconds.unwrap_or(0).min(20);
+        // Without a free waiter slot the read returns at once, as if no wait was requested.
+        match (seconds > 0).then(|| self.inbox_waiters.try_acquire().ok()) {
+            Some(Some(_permit)) => tokio::time::timeout(Duration::from_secs(seconds), wait)
                 .await
                 .unwrap_or_else(|_| read()),
+            _ => read(),
         }
+    }
+
+    /// Deletes acknowledged messages and events older than the configured retention period.
+    pub fn prune(&self) -> Result<Value> {
+        let days = i64::try_from(self.config.limits.retention_days)?;
+        self.store
+            .transaction(|db| store::prune(db, now() - days * 86_400))
     }
 
     pub fn acknowledge(&self, actor: Option<Id>, args: Acknowledge) -> Result<Message> {
@@ -213,6 +228,13 @@ fn inbox_owner(actor: Option<Id>, recipient: Option<Id>) -> Result<Id> {
         (Some(actor), _) => Ok(actor),
         (None, recipient) => recipient.context("specify a recipient when calling from the CLI"),
     }
+}
+
+/// Logs a failed background operation so its loop can continue.
+fn log_failure<T>(result: Result<T>, operation: &str) -> Option<T> {
+    result
+        .inspect_err(|error| tracing::warn!(error = format!("{error:#}"), "{operation} failed"))
+        .ok()
 }
 
 fn page_size(limit: Option<u32>) -> u32 {

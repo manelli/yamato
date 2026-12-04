@@ -23,6 +23,20 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked --all-targets
 
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+      - name: Require every line of product code to run
+        run: scripts/coverage.sh
+
   e2e_tests:
     name: E2E (${{ matrix.runtime }})
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 use std::{
     path::Path,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -11,7 +11,18 @@ use serde_json::{Value, json};
 
 use crate::domain::{Agent, Check, Event, Id, Message, Objective, Plan, Task, Workspace, now};
 
-const SCHEMA_VERSION: u32 = 2;
+/// The schema in schema.sql. Fresh databases start here and then apply every migration.
+const BASELINE_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
+/// Each migration upgrades the schema to the version it names, in order.
+const MIGRATIONS: &[(u32, &str)] = &[(
+    3,
+    "ALTER TABLE events ADD COLUMN observed_at INTEGER;
+     UPDATE events SET observed_at = json_extract(data, '$.observed_at');
+     CREATE INDEX events_observed ON events (observed_at);
+     CREATE INDEX messages_acknowledged ON messages (acknowledged_at)
+         WHERE acknowledged_at IS NOT NULL;",
+)];
 
 pub struct Store(Mutex<Connection>);
 
@@ -88,16 +99,20 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
         )?;
         let tx = db.transaction()?;
-        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let mut version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else {
-            ensure!(
-                version == SCHEMA_VERSION,
-                "database schema {version} is unsupported (expected {SCHEMA_VERSION}); use a fresh state directory"
-            );
+            version = BASELINE_VERSION;
         }
+        ensure!(
+            (BASELINE_VERSION..=SCHEMA_VERSION).contains(&version),
+            "database schema {version} is unsupported (expected {BASELINE_VERSION}–{SCHEMA_VERSION}); use a fresh state directory"
+        );
+        for (target, migration) in MIGRATIONS.iter().filter(|(target, _)| *target > version) {
+            tx.execute_batch(migration)
+                .with_context(|| format!("migrating the database to schema {target}"))?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
@@ -107,14 +122,14 @@ impl Store {
         Self::initialize(Connection::open_in_memory()?)
     }
 
-    pub fn read(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("database lock poisoned"))
+    /// Locks the connection. A panic cannot leave a transaction open, because dropping a
+    /// transaction rolls it back, so a poisoned lock still guards a consistent connection.
+    pub fn read(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn transaction<T>(&self, update: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut db = self.read()?;
+        let mut db = self.read();
         let tx = db.transaction()?;
         let result = update(&tx)?;
         tx.commit()?;
@@ -221,11 +236,9 @@ pub fn inbox(
          WHERE recipient=?1 AND (?2 OR acknowledged_at IS NULL) AND sequence>?3
          ORDER BY sequence LIMIT ?4",
     )?;
+    let recipient = recipient.to_string();
     let rows: Vec<(Message, i64)> = statement
-        .query_map(
-            params![recipient.to_string(), history, after, limit],
-            |row| Ok((decode(row)?, row.get(1)?)),
-        )?
+        .query_map(params![recipient, history, after, limit], sequenced)?
         .collect::<rusqlite::Result<_>>()?;
     let cursor = rows.last().map_or(after, |row| row.1);
     Ok(json!({"messages": rows.into_iter().map(|row| row.0).collect::<Vec<_>>(), "cursor": cursor}))
@@ -257,14 +270,26 @@ pub fn acknowledge(db: &Connection, recipient: Id, id: Id) -> Result<Message> {
 
 pub fn event(db: &Connection, event: &Event) -> Result<()> {
     db.execute(
-        "INSERT INTO events (id, objective, data) VALUES (?1, ?2, ?3)",
+        "INSERT INTO events (id, objective, observed_at, data) VALUES (?1, ?2, ?3, ?4)",
         params![
             event.id.to_string(),
             event.objective.map(|id| id.to_string()),
+            event.observed_at,
             serde_json::to_string(event)?
         ],
     )?;
     Ok(())
+}
+
+/// Deletes acknowledged messages and events recorded before the cutoff. Pending messages and
+/// the current state of records are kept.
+pub fn prune(db: &Connection, before: i64) -> Result<Value> {
+    let messages = db.execute(
+        "DELETE FROM messages WHERE acknowledged_at IS NOT NULL AND acknowledged_at < ?1",
+        [before],
+    )?;
+    let events = db.execute("DELETE FROM events WHERE observed_at < ?1", [before])?;
+    Ok(json!({"messages": messages, "events": events}))
 }
 
 pub fn events(db: &Connection, objective: Option<Id>, after: i64, limit: u32) -> Result<Value> {
@@ -272,14 +297,17 @@ pub fn events(db: &Connection, objective: Option<Id>, after: i64, limit: u32) ->
         "SELECT data, sequence FROM events WHERE (?1 IS NULL OR objective=?1) AND sequence>?2
          ORDER BY sequence LIMIT ?3",
     )?;
+    let objective = objective.map(|id| id.to_string());
     let rows: Vec<(Event, i64)> = statement
-        .query_map(
-            params![objective.map(|id| id.to_string()), after, limit],
-            |row| Ok((decode(row)?, row.get(1)?)),
-        )?
+        .query_map(params![objective, after, limit], sequenced)?
         .collect::<rusqlite::Result<_>>()?;
     let cursor = rows.last().map_or(after, |row| row.1);
     Ok(json!({"events": rows.into_iter().map(|row| row.0).collect::<Vec<_>>(), "cursor": cursor}))
+}
+
+/// Decodes a row of data and its sequence number, which pages use as their cursor.
+fn sequenced<T: DeserializeOwned>(row: &Row<'_>) -> rusqlite::Result<(T, i64)> {
+    Ok((decode(row)?, row.get(1)?))
 }
 
 fn decode<T: DeserializeOwned>(row: &Row<'_>) -> rusqlite::Result<T> {
@@ -289,17 +317,4 @@ fn decode<T: DeserializeOwned>(row: &Row<'_>) -> rusqlite::Result<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unsupported_schema_requires_a_fresh_database() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.pragma_update(None, "user_version", 1)?;
-        let error = Store::initialize(db)
-            .err()
-            .context("legacy database was unexpectedly opened")?;
-        assert!(error.to_string().contains("use a fresh state directory"));
-        Ok(())
-    }
-}
+mod tests;

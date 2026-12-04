@@ -1,20 +1,22 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tempfile::{Builder, TempDir};
 use uuid::Uuid;
 
 const YAMATO: &str = env!("CARGO_BIN_EXE_yamato");
+const REX_FIXTURE: &str = include_str!("fixtures/rex.sh");
 
 // The fixture intentionally loses the launch receipt after writing an inventory entry.
 // It implements only the documented CLI responses used by the adapter.
@@ -42,6 +44,7 @@ case "$1" in
     fi
     printf '{"address":"%s","state":"live"}\n' "$ref"
     ;;
+  attach) exit 0 ;;
   ls)
     if test -f "$test_root/disconnected"; then exit 1; fi
     for current in "$@"; do
@@ -60,9 +63,51 @@ esac
 
 struct Process(Child);
 
+impl Process {
+    /// Waits for the process to exit by itself.
+    fn finish(&mut self, within: Duration) -> Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn signal(&self, signal: Signal) -> Result<()> {
+        let pid = Pid::from_raw(i32::try_from(self.0.id())?).context("process ID")?;
+        kill_process(pid, signal)?;
+        Ok(())
+    }
+
+    /// Asks the process to stop and returns how it exited.
+    fn stop(mut self, signal: Signal) -> Result<ExitStatus> {
+        self.signal(signal)?;
+        self.finish(Duration::from_secs(20))?
+            .context("process did not stop")
+    }
+
+    /// Ends the process abruptly, as a crash or power loss would.
+    fn crash(mut self) -> Result<()> {
+        self.0.kill()?;
+        self.0.wait()?;
+        Ok(())
+    }
+}
+
 impl Drop for Process {
+    /// Stops the process cleanly when possible, so instrumented builds record their coverage.
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.signal(Signal::TERM);
+            if !matches!(self.finish(Duration::from_secs(20)), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+        }
         let _ = self.0.wait();
     }
 }
@@ -121,7 +166,7 @@ impl Environment {
             if let Some(status) = process.0.try_wait()? {
                 anyhow::bail!("daemon exited during startup: {status}");
             }
-            Ok(std::os::unix::net::UnixStream::connect(self.state.join("api.sock")).is_ok())
+            Ok(ready(&self.state.join("api.sock")))
         })?;
         Ok(process)
     }
@@ -137,16 +182,37 @@ impl Environment {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    /// Runs a command that must fail and returns its output and error text.
+    fn fail(&self, args: &[&str]) -> Result<(Value, String)> {
+        let mut command = self.command();
+        command.args(args);
+        failure(exits(command)?)
+    }
+
+    fn configure(&self, extra: &str) -> Result<()> {
+        let config = fs::read_to_string(&self.config)?;
+        fs::write(&self.config, format!("{config}{extra}"))?;
+        Ok(())
+    }
+
     fn call(&self, name: &str, arguments: Value) -> Result<Value> {
         self.run(&["call", name, &arguments.to_string()])
     }
 }
 
 struct Client {
-    _process: Process,
-    input: ChildStdin,
+    process: Process,
+    input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     next_id: u64,
+}
+
+impl Drop for Client {
+    /// The bridge exits on its own once its input ends.
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.process.finish(Duration::from_secs(10));
+    }
 }
 
 impl Client {
@@ -161,10 +227,10 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let input = process.stdin.take().unwrap();
-        let output = BufReader::new(process.stdout.take().unwrap());
+        let input = process.stdin.take();
+        let output = BufReader::new(process.stdout.take().context("bridge output")?);
         let mut client = Self {
-            _process: Process(process),
+            process: Process(process),
             input,
             output,
             next_id: 1,
@@ -173,22 +239,20 @@ impl Client {
             client.exchange("initialize", json!({"protocolVersion":"2025-11-25"}))?["protocolVersion"],
             "2025-11-25"
         );
-        writeln!(
-            client.input,
-            "{}",
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-        )?;
+        client.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         Ok(client)
+    }
+
+    fn send(&mut self, message: &Value) -> Result<()> {
+        let input = self.input.as_mut().context("bridge input is closed")?;
+        writeln!(input, "{message}")?;
+        Ok(())
     }
 
     fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(
-            self.input,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )?;
+        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         let mut line = String::new();
         self.output.read_line(&mut line)?;
         let response: Value = serde_json::from_str(&line)?;
@@ -210,6 +274,62 @@ impl Client {
         );
         Ok(result["structuredContent"]["result"].clone())
     }
+}
+
+/// Reports whether the daemon answers a ping. Accepting a connection is not enough: the daemon
+/// handles signals only once it serves requests.
+fn ready(socket: &Path) -> bool {
+    let ping = || -> Result<bool> {
+        let mut stream = UnixStream::connect(socket)?;
+        stream.write_all(b"{\"method\":\"ping\"}\n")?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply)?;
+        Ok(reply.contains("\"ready\":true"))
+    };
+    ping().unwrap_or(false)
+}
+
+/// Runs a command that should exit by itself. One that keeps running, such as a daemon that
+/// started after all, is stopped so the test fails instead of hanging.
+fn exits(mut command: Command) -> Result<Output> {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut process = Process(child);
+    let status = process
+        .finish(Duration::from_secs(20))?
+        .context("command did not exit")?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    process
+        .0
+        .stdout
+        .take()
+        .context("stdout")?
+        .read_to_end(&mut stdout)?;
+    process
+        .0
+        .stderr
+        .take()
+        .context("stderr")?
+        .read_to_end(&mut stderr)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn failure(output: Output) -> Result<(Value, String)> {
+    ensure!(
+        !output.status.success(),
+        "command unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stdout = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    Ok((stdout, String::from_utf8_lossy(&output.stderr).into_owned()))
 }
 
 fn make_executable(path: &Path, body: &str) -> Result<()> {
@@ -276,7 +396,9 @@ fn mcp_coordination_and_uncertain_launch_recovery() -> Result<()> {
     let worker_args = json!({"request_id":request,"task":task["id"]});
     let a = coordinator.call("spawn_agent", worker_args.clone())?;
     assert_eq!(a["state"], "unknown");
-    drop(daemon);
+    // The restart follows a crash, so the daemon must replace the stale socket.
+    daemon.crash()?;
+    assert!(env.state.join("api.sock").exists());
     rusqlite::Connection::open(env.state.join("state.db"))?.execute(
         "UPDATE records SET data=json_set(data, '$.runtime', 'herdr-core') WHERE kind='agent'",
         [],
@@ -608,5 +730,345 @@ fn real_rex_tracks_the_terminal_process_across_restart() -> Result<()> {
     let worker_args = json!({"id":worker["id"]});
     eventually(|| Ok(env.call("get_agent", worker_args.clone())?["state"] == "running"))?;
     assert_eq!(env.call("stop_agent", worker_args)?["state"], "stopped");
+    Ok(())
+}
+
+/// A yamato command with no state, configuration or XDG settings from the test environment.
+fn bare(home: Option<&Path>) -> Command {
+    let mut command = Command::new(YAMATO);
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    // Instrumented builds write coverage where this names.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    command
+}
+
+fn path(path: &Path) -> Result<&str> {
+    path.to_str().context("test paths are UTF-8")
+}
+
+#[test]
+fn cli_reports_usage_and_configuration_errors() -> Result<()> {
+    let (_fixtures, env) = fake_environment()?;
+    assert_eq!(env.run(&["tools"])?.as_array().map(Vec::len), Some(30));
+    let (report, error) = env.fail(&["doctor"])?;
+    assert_eq!(report["daemon"]["ready"], false);
+    assert_eq!(report["runtimes"][0]["available"], true);
+    assert!(
+        report["daemon"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("cannot reach daemon")
+    );
+    assert!(error.contains("the daemon is not reachable"));
+    let (_, error) = env.fail(&["call", "get_agent", "{"])?;
+    assert!(error.contains("arguments must be JSON"), "{error}");
+    let (_, error) = env.fail(&["call", "list_projects"])?;
+    assert!(error.contains("cannot reach daemon"), "{error}");
+    fs::write(&env.config, "[limits]\nreconcile_seconds = 0\n")?;
+    let (_, error) = env.fail(&["daemon"])?;
+    assert!(
+        error.contains("limits.reconcile_seconds must be 1–3600"),
+        "{error}"
+    );
+    fs::remove_file(&env.config)?;
+    let (_, error) = env.fail(&["doctor"])?;
+    assert!(error.contains("reading"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn default_directories_follow_xdg_variables_and_home() -> Result<()> {
+    let (fixtures, _env) = fake_environment()?;
+    let root = Builder::new().prefix("yx-").tempdir_in("/tmp")?;
+    let home = root.path();
+    let configured = home.join("config/yamato");
+    fs::create_dir_all(&configured)?;
+    let hc = fixtures.path().join("hc");
+    fs::write(
+        configured.join("config.toml"),
+        format!(
+            "[runtime]\nprovider = \"herdr\"\nherdr = {:?}\n",
+            path(&hc)?
+        ),
+    )?;
+    let xdg = || {
+        let mut command = bare(Some(home));
+        command
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CONFIG_HOME", home.join("config"));
+        command
+    };
+    let mut daemon = xdg();
+    let daemon = Process(daemon.arg("daemon").spawn()?);
+    let socket = home.join("state/yamato/api.sock");
+    eventually(|| Ok(ready(&socket)))?;
+    let output = xdg().arg("doctor").output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["runtimes"][0]["executable"], path(&hc)?);
+    assert!(daemon.stop(Signal::TERM)?.success());
+
+    // Empty variables fall back to the home directory.
+    let mut fallback = bare(Some(home));
+    fallback
+        .env("XDG_STATE_HOME", "")
+        .env("XDG_CONFIG_HOME", "");
+    let (report, _) = failure(exits({
+        fallback.arg("doctor");
+        fallback
+    })?)?;
+    assert!(
+        report["daemon"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains(path(&home.join(".local/state/yamato/api.sock"))?)
+    );
+    assert_eq!(report["runtimes"][0]["executable"], Value::Null);
+
+    let (_, error) = failure(exits({
+        let mut command = bare(None);
+        command.arg("doctor");
+        command
+    })?)?;
+    assert!(error.contains("HOME is unset"), "{error}");
+    let (_, error) = failure(exits({
+        let mut command = bare(None);
+        command
+            .arg("--state-dir")
+            .arg(home.join("state"))
+            .arg("doctor");
+        command
+    })?)?;
+    assert!(error.contains("HOME is unset"), "{error}");
+    let tilde = home.join("tilde.toml");
+    fs::write(&tilde, "[projects.home]\npath = \"~/project\"\n")?;
+    let (_, error) = failure(exits({
+        let mut command = bare(None);
+        command
+            .arg("--state-dir")
+            .arg(home.join("state"))
+            .arg("--config")
+            .arg(&tilde)
+            .arg("doctor");
+        command
+    })?)?;
+    assert!(error.contains("HOME is unset"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn relative_paths_resolve_from_the_working_directory() -> Result<()> {
+    let root = Builder::new().prefix("yw-").tempdir_in("/tmp")?;
+    let directory = root.path();
+    fs::create_dir(directory.join("project"))?;
+    fs::write(
+        directory.join("relative.toml"),
+        "[projects.app]\npath = \"project\"\n",
+    )?;
+    let relative = || {
+        let mut command = bare(Some(directory));
+        command
+            .current_dir(directory)
+            .args(["--state-dir", "state", "--config", "relative.toml"]);
+        command
+    };
+    let _daemon = Process(relative().arg("daemon").spawn()?);
+    eventually(|| Ok(ready(&directory.join("state/api.sock"))))?;
+    let output = relative().args(["call", "list_projects"]).output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let projects: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        projects["app"]["path"],
+        path(&fs::canonicalize(directory)?.join("project"))?
+    );
+    Ok(())
+}
+
+#[test]
+fn daemon_guards_its_state_directory() -> Result<()> {
+    let (_fixtures, env) = fake_environment()?;
+    fs::create_dir(&env.state)?;
+    fs::set_permissions(&env.state, fs::Permissions::from_mode(0o755))?;
+    let (_, error) = env.fail(&["daemon"])?;
+    assert!(
+        error.contains("must be a private directory (chmod 700)"),
+        "{error}"
+    );
+    fs::set_permissions(&env.state, fs::Permissions::from_mode(0o700))?;
+    let socket = env.state.join("api.sock");
+    fs::write(&socket, "")?;
+    let (_, error) = env.fail(&["daemon"])?;
+    assert!(error.contains("refusing to replace non-socket"), "{error}");
+    fs::remove_file(&socket)?;
+
+    let daemon = env.daemon()?;
+    let (_, error) = env.fail(&["daemon"])?;
+    assert!(
+        error.contains("could not acquire the state directory lock"),
+        "{error}"
+    );
+    assert!(daemon.stop(Signal::INT)?.success());
+    assert!(!socket.exists(), "a clean stop removes the socket");
+
+    // A socket path that can no longer be removed is reported without failing the stop.
+    let daemon = env.daemon()?;
+    fs::remove_file(&socket)?;
+    fs::create_dir(&socket)?;
+    assert!(daemon.stop(Signal::TERM)?.success());
+    fs::remove_dir(&socket)?;
+
+    let elsewhere = |state: &Path| {
+        let mut command = Command::new(YAMATO);
+        command
+            .arg("--state-dir")
+            .arg(state)
+            .arg("--config")
+            .arg(&env.config)
+            .arg("daemon");
+        command
+    };
+    let (_, error) = failure(exits(elsewhere(&env.state.join("daemon.lock/state")))?)?;
+    assert!(error.contains("creating"), "{error}");
+    let (_, error) = failure(exits(elsewhere(&env.state.join("x".repeat(120))))?)?;
+    assert!(error.contains("binding local socket"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn cli_starts_and_attaches_supervisors() -> Result<()> {
+    let (fixtures, env) = fake_environment()?;
+    let project = fixtures.path().join("project");
+    fs::create_dir(&project)?;
+    env.configure(&format!("[projects.app]\npath = {:?}\n", path(&project)?))?;
+    let _daemon = env.daemon()?;
+    assert_eq!(env.run(&["doctor"])?["daemon"]["ready"], true);
+    assert_eq!(
+        env.run(&["start-supervisor", "--attach"])?["state"],
+        "running"
+    );
+    let placed = env.run(&["start-supervisor", "--project", "app"])?;
+    assert_eq!(placed["cwd"], path(&project)?);
+    let id = placed["id"].as_str().context("agent ID")?;
+    let attached = env.command().args(["attach", id]).status()?;
+    assert!(attached.success());
+
+    let mut piped = env
+        .command()
+        .args(["call", "get_agent", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    piped
+        .stdin
+        .take()
+        .context("stdin")?
+        .write_all(json!({"id": id}).to_string().as_bytes())?;
+    let output = piped.wait_with_output()?;
+    assert!(output.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?["id"], id);
+    let mut oversized = env
+        .command()
+        .args(["call", "get_agent", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = oversized.stdin.take().context("stdin")?;
+    let _ = input.write_all(&vec![b' '; 1024 * 1024 + 1]);
+    drop(input);
+    let (_, error) = failure(oversized.wait_with_output()?)?;
+    assert!(
+        error.contains("JSON arguments exceed 1048576 bytes"),
+        "{error}"
+    );
+
+    fs::write(fixtures.path().join("lose-receipt"), "")?;
+    let (uncertain, error) = env.fail(&["start-supervisor"])?;
+    assert_eq!(uncertain["state"], "unknown");
+    assert!(error.contains("supervisor launch is uncertain"), "{error}");
+    let launch = uncertain["launch_id"].as_str().context("launch ID")?;
+    fs::remove_file(fixtures.path().join(launch))?;
+    let uncertain = uncertain["id"].as_str().context("agent ID")?;
+    let (_, error) = env.fail(&["attach", uncertain])?;
+    assert!(
+        error.contains("agent has no native terminal attachment"),
+        "{error}"
+    );
+
+    // A client that disconnects mid-request does not disturb the daemon.
+    let mut partial = UnixStream::connect(env.state.join("api.sock"))?;
+    partial.write_all(b"{\"method\"")?;
+    drop(partial);
+    assert_eq!(env.run(&["doctor"])?["daemon"]["ready"], true);
+    Ok(())
+}
+
+#[test]
+fn shutdown_lets_requests_in_flight_finish() -> Result<()> {
+    let (_fixtures, env) = fake_environment()?;
+    let daemon = env.daemon()?;
+    let supervisor = env.run(&["start-supervisor"])?;
+    let wait = json!({"recipient": supervisor["id"], "wait_seconds": 5});
+    let waiting = env
+        .command()
+        .args(["call", "get_messages", &wait.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    thread::sleep(Duration::from_millis(1500));
+    assert!(daemon.stop(Signal::TERM)?.success());
+    let output = waiting.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["messages"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn rex_sessions_open_in_the_native_client() -> Result<()> {
+    let fixtures = Builder::new().prefix("yr-").tempdir_in("/tmp")?;
+    let rex = fixtures.path().join("rex");
+    let provider = fixtures.path().join("codex");
+    make_executable(&rex, REX_FIXTURE)?;
+    make_executable(&provider, "#!/bin/sh\n")?;
+    let env = Environment::with_runtime("rex", None, &provider)?;
+    let config = fs::read_to_string(&env.config)?.replace(
+        "[runtime]\n",
+        &format!(
+            "[runtime]\nrex={:?}\nrex_socket={:?}\n",
+            path(&rex)?,
+            path(&fixtures.path().join("rex.sock"))?
+        ),
+    );
+    fs::write(&env.config, config)?;
+    let _daemon = env.daemon()?;
+    let (started, error) = env.fail(&["start-supervisor", "--attach"])?;
+    assert_eq!(started["state"], "running");
+    assert_eq!(started["native_session"]["client"], "Rex");
+    assert!(error.contains("in the \"Rex\" client"), "{error}");
+    let id = started["id"].as_str().context("agent ID")?;
+    let (_, error) = env.fail(&["attach", id])?;
+    assert!(error.contains("open session"), "{error}");
     Ok(())
 }

@@ -97,7 +97,7 @@ impl Core {
     }
 
     pub fn get_objective(&self, id: Id) -> Result<Value> {
-        let db = self.store.read()?;
+        let db = self.store.read();
         let objective: Objective = store::get(&db, id)?;
         let tasks = store::list::<Task>(&db, Some(id), 0, 30)?;
         let plans = store::list::<Plan>(&db, Some(id), 0, 30)?;
@@ -181,6 +181,13 @@ impl Core {
         }
         self.store.transaction(|db| {
             let mut task: Task = store::get(db, args.id)?;
+            let objective: Objective = store::get(db, task.objective)?;
+            ensure!(
+                !objective.state.closed() || args.state.is_none_or(WorkState::closed),
+                "objective is closed"
+            );
+            let state_changed = args.state.is_some_and(|state| state != task.state);
+            let dependencies_changed = args.depends_on.is_some();
             if let Some(description) = args.description {
                 task.description = description;
             }
@@ -199,27 +206,20 @@ impl Core {
                 dependencies.sort_unstable();
                 dependencies.dedup();
                 task.depends_on = dependencies;
-                let mut tasks = store::list::<Task>(db, Some(task.objective), 0, u32::MAX)?;
-                tasks.retain(|row| row.id != task.id);
-                tasks.push(Task {
-                    id: task.id,
-                    objective: task.objective,
-                    description: String::new(),
-                    depends_on: task.depends_on.clone(),
-                    assignees: Vec::new(),
-                    state: task.state,
-                    assessment: None,
-                });
-                let graph: BTreeMap<_, _> = tasks
-                    .iter()
-                    .map(|task| (&task.id, &task.depends_on))
-                    .collect();
+                let tasks = store::list::<Task>(db, Some(task.objective), 0, u32::MAX)?;
+                let mut graph: BTreeMap<_, _> =
+                    tasks.iter().map(|row| (&row.id, &row.depends_on)).collect();
+                graph.insert(&task.id, &task.depends_on);
                 check_dependencies(&graph)?;
             }
             if let Some(state) = args.state {
                 task.state = state;
             }
-            if matches!(task.state, WorkState::Active | WorkState::Completed) {
+            // Prerequisites gate starting and completing work. Unrelated edits to a task that is
+            // already active stay possible after a prerequisite is reopened.
+            if (state_changed || dependencies_changed)
+                && matches!(task.state, WorkState::Active | WorkState::Completed)
+            {
                 ready(db, &task)?;
             }
             store::save(db, &task)?;
@@ -362,7 +362,7 @@ impl Core {
             }
             Err(error) => {
                 workspace.state = WorkspaceState::Uncertain;
-                workspace.detail = Some(error.to_string());
+                workspace.detail = Some(format!("{error:#}"));
             }
         }
         self.store.transaction(|db| {

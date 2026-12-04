@@ -1,12 +1,13 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::{
     adapters::{
         providers::{self, Invocation, LaunchCommand, Provider},
-        runtimes::{self, Runtime, Session},
+        runtimes::{self, Runtime, Session, TerminalAction},
     },
     domain::{
         Agent, AgentState, Event, Id, Objective, Role, Task, WorkState, Workspace, WorkspaceState,
@@ -15,7 +16,10 @@ use crate::{
     tools::{Query, Resume, Retire, Spawn},
 };
 
-use super::{Core, check_text, event_message, queue, scope};
+use super::{Core, check_text, event_message, log_failure, queue, scope};
+
+/// How often acknowledged messages and old events are pruned.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 impl Core {
     fn provider(&self, selection: Option<&str>) -> Result<Provider> {
@@ -54,7 +58,7 @@ impl Core {
 
     pub async fn agent_view(&self, id: Id) -> Result<Value> {
         let _operation = self.lifecycle.lock().await;
-        let mut agent: Agent = store::get(&*self.store.read()?, id)?;
+        let mut agent: Agent = store::get(&self.store.read(), id)?;
         if agent.state.tracked() {
             let runtime = self.runtime(Some(&agent.runtime))?;
             self.refresh(&runtime, &mut agent).await?;
@@ -89,9 +93,10 @@ impl Core {
     pub async fn spawn(&self, actor: Option<Id>, role: Role, args: Spawn) -> Result<Value> {
         let _operation = self.lifecycle.lock().await;
         let id = args.request_id.unwrap_or_else(Id::new_v4);
-        if let Some(existing) = store::find::<Agent>(&*self.store.read()?, id)? {
+        let existing = store::find::<Agent>(&self.store.read(), id)?;
+        if let Some(existing) = existing {
             ensure!(
-                existing.parent == actor && existing.role == role,
+                same_launch(&existing, actor, role, &args),
                 "request id is already used by another launch"
             );
             return self.view(&existing);
@@ -106,7 +111,7 @@ impl Core {
             }
         }
         let parent = actor
-            .map(|id| store::get::<Agent>(&*self.store.read()?, id))
+            .map(|id| store::get::<Agent>(&self.store.read(), id))
             .transpose()?;
         let provider = self.provider(args.provider.as_deref().or_else(|| {
             parent.as_ref().map(|agent| agent.provider.as_str()).or(self
@@ -139,19 +144,22 @@ impl Core {
             let workspace = args.workspace.map(|id| store::get::<Workspace>(db, id)).transpose()?;
             let project = project.or_else(|| workspace.as_ref().map(|workspace| workspace.project.clone()));
             let settings = project.as_ref().map(|name| self.config.projects.get(name).with_context(|| format!("unknown project {name}"))).transpose()?;
-            let cwd = if let Some(workspace) = workspace {
-                ensure!(workspace.state == WorkspaceState::Ready, "workspace is not ready");
-                ensure!(project.as_deref() == Some(&workspace.project), "workspace belongs to another project");
-                workspace.path.context("ready workspace has no path")?
-            } else if let Some(path) = settings.map(|settings| &settings.path) {
-                path.to_owned()
-            } else if let Some(path) = &args.cwd {
-                ensure!(path.is_absolute(), "working directory must be absolute");
-                path.to_owned()
-            } else if let Some(parent) = &parent {
-                parent.cwd.clone()
-            } else {
-                self.state.clone()
+            // An explicit workspace or working directory takes precedence over inherited defaults.
+            let cwd = match (workspace, &args.cwd) {
+                (Some(_), Some(_)) => bail!("specify either a workspace or a working directory, not both"),
+                (Some(workspace), None) => {
+                    ensure!(workspace.state == WorkspaceState::Ready, "workspace is not ready");
+                    ensure!(project.as_deref() == Some(&workspace.project), "workspace belongs to another project");
+                    workspace.path.context("ready workspace has no path")?
+                }
+                (None, Some(path)) => {
+                    ensure!(path.is_absolute(), "working directory must be absolute");
+                    path.to_owned()
+                }
+                (None, None) => settings
+                    .map(|settings| settings.path.clone())
+                    .or_else(|| parent.as_ref().map(|parent| parent.cwd.clone()))
+                    .unwrap_or_else(|| self.state.clone()),
             };
             ensure!(cwd.is_dir(), "working directory {} does not exist", cwd.display());
             if role == Role::Worker { self.check_worker_limit(db)?; }
@@ -160,7 +168,7 @@ impl Core {
                 model: args.model.clone().or_else(|| if role == Role::Supervisor { self.config.supervisor.model.clone() } else { None }),
                 parent: actor, objective, task: args.task, project, workspace: args.workspace, cwd,
                 reason: args.reason.clone(), state: AgentState::Launching, launch_id: Id::new_v4(),
-                runtime_ref: None, provider_ref: None, detail: None,
+                runtime_ref: None, provider_ref: None, detail: None, reported_unknown: false,
             };
             let mut prompt = args.prompt.clone();
             if let Some(task_id) = agent.task {
@@ -181,23 +189,10 @@ impl Core {
             }
             let program = self.program(&provider, &agent, None, prompt.as_deref())?;
             agent.provider_ref.clone_from(&program.provider_ref);
-            self.record_agent(db, &agent, "agent_launch_requested")?;
+            record_agent(db, &agent, "agent_launch_requested")?;
             Ok((agent, program))
         })?;
-        let parent_ref = if let Some(parent) = parent.filter(|parent| {
-            runtime.parent_links() && runtimes::canonical_id(&parent.runtime) == runtime.id
-        }) {
-            if let Ok(Session::Live { reference }) = runtime
-                .inspect(parent.launch_id, parent.runtime_ref.as_deref())
-                .await
-            {
-                Some(reference)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let parent_ref = parent_terminal(&runtime, parent.as_ref()).await;
         self.launch(&runtime, &mut agent, program, parent_ref.as_deref())
             .await
     }
@@ -254,17 +249,17 @@ impl Core {
             }
             Err(error) => {
                 agent.state = AgentState::Unknown;
-                agent.detail = Some(error.to_string());
+                agent.detail = Some(format!("{error:#}"));
             }
         }
         self.store
-            .transaction(|db| self.record_agent(db, agent, "agent_launch_result"))?;
+            .transaction(|db| record_agent(db, agent, "agent_launch_result"))?;
         self.view(agent)
     }
 
     pub async fn resume(&self, _actor: Option<Id>, args: Resume) -> Result<Value> {
         let _operation = self.lifecycle.lock().await;
-        let mut agent: Agent = store::get(&*self.store.read()?, args.id)?;
+        let mut agent: Agent = store::get(&self.store.read(), args.id)?;
         let runtime = self.runtime(Some(&agent.runtime))?;
         if agent.state.tracked() {
             self.refresh(&runtime, &mut agent).await?;
@@ -291,6 +286,7 @@ impl Core {
         agent.provider_ref = Some(reference.clone());
         agent.state = AgentState::Launching;
         agent.detail = None;
+        agent.reported_unknown = false;
         let program = self.program(&provider, &agent, Some(&reference), args.prompt.as_deref())?;
         self.store.transaction(|db| {
             if agent.role == Role::Worker {
@@ -304,69 +300,60 @@ impl Core {
                 );
                 super::work::ready(db, &task)?;
             }
-            self.record_agent(db, &agent, "agent_resume_requested")
+            record_agent(db, &agent, "agent_resume_requested")
         })?;
         let parent = agent
             .parent
-            .map(|id| store::get::<Agent>(&*self.store.read()?, id))
+            .map(|id| store::get::<Agent>(&self.store.read(), id))
             .transpose()?;
-        let parent_ref = if let Some(parent) = parent.filter(|parent| {
-            runtime.parent_links() && runtimes::canonical_id(&parent.runtime) == runtime.id
-        }) {
-            match runtime
-                .inspect(parent.launch_id, parent.runtime_ref.as_deref())
-                .await
-            {
-                Ok(Session::Live { reference }) => Some(reference),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let parent_ref = parent_terminal(&runtime, parent.as_ref()).await;
         self.launch(&runtime, &mut agent, program, parent_ref.as_deref())
             .await
     }
 
-    pub async fn control(&self, id: Id, action: &str, lines: u32) -> Result<Value> {
+    pub async fn control(&self, id: Id, action: TerminalAction) -> Result<Value> {
         let _operation = self.lifecycle.lock().await;
-        let mut agent: Agent = store::get(&*self.store.read()?, id)?;
-        if action == "stop" && agent.state == AgentState::Stopped {
+        let mut agent: Agent = store::get(&self.store.read(), id)?;
+        if action == TerminalAction::Stop && agent.state == AgentState::Stopped {
             return self.view(&agent);
         }
         ensure!(agent.state != AgentState::Retired, "agent has been retired");
         let runtime = self.runtime(Some(&agent.runtime))?;
-        let reference = match runtime
+        let session = runtime
             .inspect(agent.launch_id, agent.runtime_ref.as_deref())
-            .await?
-        {
-            Session::Live { reference } => reference,
-            Session::Exited { reference, .. } if action == "output" => reference,
-            _ => bail!("no matching live runtime session for {id}"),
-        };
-        match action {
-            "stop" => {
-                runtime.stop(&reference).await?;
-                agent.state = AgentState::Stopped;
-                agent.detail = None;
-                self.store
-                    .transaction(|db| self.record_agent(db, &agent, "agent_stopped"))?;
-                self.view(&agent)
-            }
-            "interrupt" => {
+            .await?;
+        match (action, session) {
+            // A session whose server is gone has nothing left to stop.
+            (TerminalAction::Stop, Session::Gone) => {}
+            // Exited sessions are kept for observation until they are stopped explicitly.
+            (
+                TerminalAction::Stop,
+                Session::Live { reference } | Session::Exited { reference, .. },
+            ) => runtime.stop(&reference).await?,
+            (TerminalAction::Interrupt, Session::Live { reference }) => {
                 runtime.interrupt(&reference).await?;
-                Ok(json!({"id":id,"interruption":"requested"}))
+                return Ok(json!({"id":id,"interruption":"requested"}));
             }
-            "output" => Ok(
-                json!({"id":id,"source":"runtime_terminal","text":runtime.output(&reference, lines).await?}),
-            ),
-            _ => bail!("unknown runtime action"),
+            (
+                TerminalAction::Capture(lines),
+                Session::Live { reference } | Session::Exited { reference, .. },
+            ) => {
+                let text = runtime.output(&reference, lines).await?;
+                return Ok(json!({"id":id,"source":"runtime_terminal","text":text}));
+            }
+            _ => bail!("no matching runtime session for {id}"),
         }
+        agent.state = AgentState::Stopped;
+        agent.detail = None;
+        self.store
+            .transaction(|db| record_agent(db, &agent, "agent_stopped"))?;
+        self.view(&agent)
     }
 
     pub async fn retire(&self, args: Retire) -> Result<Value> {
         check_text(&args.reason, "retirement reason", 4_000)?;
         let _operation = self.lifecycle.lock().await;
-        let mut agent: Agent = store::get(&*self.store.read()?, args.id)?;
+        let mut agent: Agent = store::get(&self.store.read(), args.id)?;
         if agent.state == AgentState::Retired {
             return self.view(&agent);
         }
@@ -380,7 +367,7 @@ impl Core {
         agent.state = AgentState::Retired;
         agent.detail = Some(args.reason);
         self.store
-            .transaction(|db| self.record_agent(db, &agent, "agent_retired"))?;
+            .transaction(|db| record_agent(db, &agent, "agent_retired"))?;
         self.view(&agent)
     }
 
@@ -388,22 +375,31 @@ impl Core {
         let mut timer =
             tokio::time::interval(Duration::from_secs(self.config.limits.reconcile_seconds));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut pruned_at: Option<Instant> = None;
         loop {
             timer.tick().await;
-            if let Err(error) = self.reconcile().await {
-                tracing::warn!(%error, "runtime reconciliation failed");
+            log_failure(self.reconcile().await, "runtime reconciliation");
+            if pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_INTERVAL) {
+                pruned_at = Some(Instant::now());
+                log_failure(self.prune(), "retention pruning");
             }
         }
     }
 
+    /// Refreshes every tracked agent. One agent's failure does not prevent the others' refresh.
     pub async fn reconcile(&self) -> Result<()> {
-        let agents = store::tracked_agents(&*self.store.read()?)?;
+        let agents = store::tracked_agents(&self.store.read())?;
         for tracked in agents {
-            let _operation = self.lifecycle.lock().await;
-            let mut agent: Agent = store::get(&*self.store.read()?, tracked.id)?;
-            if !agent.state.tracked() {
-                continue;
-            }
+            let result = self.reconcile_agent(tracked.id).await;
+            log_failure(result, &format!("reconciliation of agent {}", tracked.id));
+        }
+        Ok(())
+    }
+
+    async fn reconcile_agent(&self, id: Id) -> Result<()> {
+        let _operation = self.lifecycle.lock().await;
+        let mut agent: Agent = store::get(&self.store.read(), id)?;
+        if agent.state.tracked() {
             let runtime = self.runtime(Some(&agent.runtime))?;
             self.refresh(&runtime, &mut agent).await?;
         }
@@ -424,6 +420,11 @@ impl Core {
                 Some(reference),
                 exit_code.map(|code| format!("process exit code {code}")),
             ),
+            Ok(Session::Gone) => (
+                AgentState::Exited,
+                agent.runtime_ref.clone(),
+                Some("runtime server is not running".into()),
+            ),
             Ok(Session::Missing) => (
                 AgentState::Unknown,
                 agent.runtime_ref.clone(),
@@ -432,22 +433,35 @@ impl Core {
             Err(error) => (
                 AgentState::Unknown,
                 agent.runtime_ref.clone(),
-                Some(error.to_string()),
+                Some(format!("{error:#}")),
             ),
         };
         if agent.state == state && agent.runtime_ref == reference && agent.detail == detail {
             return Ok(());
         }
+        // Exits are final for a launch. An uncertain state is reported once per launch so a
+        // flapping runtime connection does not flood the responsible inbox.
+        let notify = match state {
+            AgentState::Exited => true,
+            AgentState::Unknown => !agent.reported_unknown,
+            _ => false,
+        };
+        agent.reported_unknown |= notify && state == AgentState::Unknown;
         agent.state = state;
         agent.runtime_ref = reference;
         agent.detail = detail;
-        self.store
-            .transaction(|db| self.record_agent(db, agent, "runtime_state_observed"))?;
+        self.store.transaction(|db| {
+            let event = record_agent(db, agent, "runtime_state_observed")?;
+            if notify {
+                notify_responsible(db, agent, &event)?;
+            }
+            Ok(())
+        })?;
         self.signal_inboxes();
         Ok(())
     }
 
-    fn check_worker_limit(&self, db: &rusqlite::Connection) -> Result<()> {
+    fn check_worker_limit(&self, db: &Connection) -> Result<()> {
         if let Some(limit) = self.config.limits.max_workers {
             let count = store::tracked_agents(db)?
                 .into_iter()
@@ -460,49 +474,85 @@ impl Core {
         }
         Ok(())
     }
+}
 
-    fn record_agent(&self, db: &rusqlite::Connection, agent: &Agent, kind: &str) -> Result<()> {
-        let runtime = runtimes::canonical_id(&agent.runtime);
-        tracing::debug!(agent = %agent.id, launch = %agent.launch_id, %runtime, state = ?agent.state, %kind, "agent state");
-        store::save(db, agent)?;
-        let runtime_event = kind == "runtime_state_observed";
-        let mut event = Event::new(
-            if runtime_event {
-                "runtime"
-            } else {
-                "application"
-            },
-            kind,
-            json!({
-                "state":agent.state,"launch_id":agent.launch_id,"runtime":runtime,"runtime_ref":agent.runtime_ref,"detail":agent.detail
-            }),
-        );
-        event.agent = Some(agent.id);
-        event.objective = agent.objective;
-        event.task = agent.task;
-        store::event(db, &event)?;
-        if runtime_event && matches!(agent.state, AgentState::Exited | AgentState::Unknown) {
-            let supervisor = agent
-                .objective
-                .map(|id| store::get::<Objective>(db, id))
-                .transpose()?
-                .and_then(|objective| objective.supervisor);
-            if let Some(recipient) = agent
-                .parent
-                .or(supervisor)
-                .filter(|recipient| *recipient != agent.id)
-            {
-                queue(
-                    db,
-                    &event_message(
-                        &event,
-                        recipient,
-                        "runtime",
-                        json!({"agent":agent.id,"event":event.kind,"state":event.payload}),
-                    ),
-                )?;
-            }
-        }
-        Ok(())
+/// Reports whether a repeated spawn request matches the launch first recorded for its ID.
+fn same_launch(existing: &Agent, actor: Option<Id>, role: Role, args: &Spawn) -> bool {
+    fn matches<T: PartialEq>(requested: Option<&T>, recorded: Option<&T>) -> bool {
+        requested.is_none_or(|value| Some(value) == recorded)
     }
+    existing.parent == actor
+        && existing.role == role
+        && matches(args.task.as_ref(), existing.task.as_ref())
+        && matches(args.objective.as_ref(), existing.objective.as_ref())
+        && matches(args.workspace.as_ref(), existing.workspace.as_ref())
+        && matches(args.project.as_ref(), existing.project.as_ref())
+        && matches(args.provider.as_ref(), Some(&existing.provider))
+        && matches(args.model.as_ref(), existing.model.as_ref())
+        && matches(args.reason.as_ref(), existing.reason.as_ref())
+        && matches(args.cwd.as_ref(), Some(&existing.cwd))
+        && args.runtime.as_deref().is_none_or(|runtime| {
+            runtimes::canonical_id(runtime) == runtimes::canonical_id(&existing.runtime)
+        })
+}
+
+/// Finds the parent's live terminal when the runtime can record parent links.
+async fn parent_terminal(runtime: &Runtime, parent: Option<&Agent>) -> Option<String> {
+    let parent = parent.filter(|parent| {
+        runtime.parent_links() && runtimes::canonical_id(&parent.runtime) == runtime.id
+    })?;
+    match runtime
+        .inspect(parent.launch_id, parent.runtime_ref.as_deref())
+        .await
+    {
+        Ok(Session::Live { reference }) => Some(reference),
+        _ => None,
+    }
+}
+
+fn record_agent(db: &Connection, agent: &Agent, kind: &str) -> Result<Event> {
+    let runtime = runtimes::canonical_id(&agent.runtime);
+    tracing::debug!(agent = %agent.id, launch = %agent.launch_id, %runtime, state = ?agent.state, %kind, "agent state");
+    store::save(db, agent)?;
+    let mut event = Event::new(
+        if kind == "runtime_state_observed" {
+            "runtime"
+        } else {
+            "application"
+        },
+        kind,
+        json!({
+            "state":agent.state,"launch_id":agent.launch_id,"runtime":runtime,"runtime_ref":agent.runtime_ref,"detail":agent.detail
+        }),
+    );
+    event.agent = Some(agent.id);
+    event.objective = agent.objective;
+    event.task = agent.task;
+    store::event(db, &event)?;
+    Ok(event)
+}
+
+/// Queues a runtime observation for the agent's parent, or else its objective's supervisor.
+fn notify_responsible(db: &Connection, agent: &Agent, event: &Event) -> Result<()> {
+    let supervisor = agent
+        .objective
+        .map(|id| store::get::<Objective>(db, id))
+        .transpose()?
+        .and_then(|objective| objective.supervisor);
+    if let Some(recipient) = agent
+        .parent
+        .or(supervisor)
+        .filter(|recipient| *recipient != agent.id)
+    {
+        queue(
+            db,
+            &event_message(
+                event,
+                recipient,
+                "runtime",
+                json!({"agent":agent.id,"event":event.kind,"state":event.payload}),
+            ),
+        )?;
+    }
+    Ok(())
 }

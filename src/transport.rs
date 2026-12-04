@@ -19,7 +19,7 @@ use tokio::{
 
 use crate::{
     config::Config,
-    core::Core,
+    core::{Core, MAX_INBOX_WAITERS},
     domain::{Id, Role},
     store::Store,
     tools::{self, Spawn},
@@ -27,7 +27,11 @@ use crate::{
 
 const MAX_REQUEST: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
-const MAX_CLIENTS: usize = 48;
+/// Inbox reads may wait for messages, so the limit leaves room for other calls beyond the
+/// waiters.
+const MAX_CLIENTS: usize = MAX_INBOX_WAITERS + 128;
+/// How long shutdown waits for in-flight requests before cancelling them.
+const DRAIN: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -87,11 +91,17 @@ pub async fn daemon(state: PathBuf, config: Config, binary: PathBuf) -> Result<(
     lock.try_lock()
         .context("could not acquire the state directory lock; another daemon may be running")?;
     let path = socket_path(&state);
+    // The lock proves no other daemon serves this directory, so a leftover socket is stale.
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
-        Ok(_) => bail!("refusing to replace non-socket {}", path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_socket(),
+                "refusing to replace non-socket {}",
+                path.display()
+            );
+            fs::remove_file(&path)?;
+        }
+        Err(error) => ensure!(error.kind() == std::io::ErrorKind::NotFound, error),
     }
     let listener = UnixListener::bind(&path)
         .with_context(|| format!("binding local socket {}", path.display()))?;
@@ -134,14 +144,12 @@ pub async fn daemon(state: PathBuf, config: Config, binary: PathBuf) -> Result<(
     }
     drop(listener);
     background.shutdown().await;
-    if timeout(Duration::from_secs(15), async {
+    let drained = timeout(DRAIN, async {
         while clients.join_next().await.is_some() {}
     })
-    .await
-    .is_err()
-    {
-        clients.shutdown().await;
-    }
+    .await;
+    tracing::debug!(drained = drained.is_ok(), "local requests finished");
+    clients.shutdown().await;
     tracing::info!("yamato daemon stopped");
     Ok(())
 }
@@ -261,3 +269,6 @@ pub async fn read_arguments() -> Result<Value> {
     );
     Ok(serde_json::from_slice(&bytes)?)
 }
+
+#[cfg(test)]
+mod tests;

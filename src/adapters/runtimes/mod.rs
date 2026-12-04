@@ -24,7 +24,8 @@ enum Backend {
     Rex { socket: Option<PathBuf> },
 }
 
-enum TerminalAction {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalAction {
     Stop,
     Interrupt,
     Capture(u32),
@@ -44,7 +45,10 @@ pub enum Session {
         reference: String,
         exit_code: Option<i32>,
     },
+    /// The launch identity is absent, so its outcome is uncertain.
     Missing,
+    /// The runtime server that owned the session is not running, so the session cannot be live.
+    Gone,
 }
 
 pub fn canonical_id(id: &str) -> &str {
@@ -166,7 +170,7 @@ impl Runtime {
     pub async fn inspect(&self, launch: Id, known: Option<&str>) -> Result<Session> {
         match &self.backend {
             Backend::Herdr => herdr::inspect(self.command()?, launch).await,
-            Backend::Tmux(_) => tmux::inspect(self.command()?, session_name(launch)).await,
+            Backend::Tmux(adapter) => adapter.inspect(self.command()?, session_name(launch)).await,
             Backend::Rex { socket } => {
                 rex::inspect(
                     self.executable_path()?,
@@ -228,10 +232,15 @@ impl Runtime {
         let bytes = self
             .control(reference, TerminalAction::Capture(lines))
             .await?;
-        let text = String::from_utf8_lossy(&bytes);
-        let selected: Vec<_> = text.lines().rev().take(lines as usize).collect();
-        Ok(selected.into_iter().rev().collect::<Vec<_>>().join("\n"))
+        Ok(last_lines(&String::from_utf8_lossy(&bytes), lines))
     }
+}
+
+/// Terminal captures can be padded to the pane height, so trailing blank lines are dropped
+/// before selecting the most recent lines.
+fn last_lines(text: &str, lines: u32) -> String {
+    let selected: Vec<_> = text.trim_end().lines().rev().take(lines as usize).collect();
+    selected.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
 async fn execute(id: &str, command: &mut Command) -> Result<Vec<u8>> {
