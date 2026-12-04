@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked --all-targets
+
+  e2e_tests:
+    name: E2E (${{ matrix.runtime }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: tmux
+            test: real_tmux_keeps_agent_alive_after_daemon_restart
+          - runtime: herdr-core
+            test: real_herdr_core_preserves_parent_and_launch_identity
+          - runtime: rex
+            test: real_rex_tracks_the_terminal_process_across_restart
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Install tmux
+        if: matrix.runtime == 'tmux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux
+          tmux -V
+      - name: Install Herdr Core
+        if: matrix.runtime == 'herdr-core'
+        env:
+          HC_INSTALL_DIR: ${{ runner.temp }}/herdr-bin
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://releases.herdr.dev/core/install.sh -o "$RUNNER_TEMP/install-herdr.sh"
+          sh "$RUNNER_TEMP/install-herdr.sh"
+          "$HC_INSTALL_DIR/hc" --version
+          printf 'YAMATO_TEST_HERDR_CORE=%s\n' "$HC_INSTALL_DIR/hc" >> "$GITHUB_ENV"
+      - name: Install Rex
+        if: matrix.runtime == 'rex'
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://pkgs.superlogical.com/rex/install.sh -o "$RUNNER_TEMP/install-rex.sh"
+          sh "$RUNNER_TEMP/install-rex.sh" --tarball --channel stable
+          /usr/local/bin/rex version
+          printf 'YAMATO_TEST_REX=%s\n' /usr/local/bin/rex >> "$GITHUB_ENV"
+      - name: Run runtime end-to-end test
+        env:
+          E2E_TEST: ${{ matrix.test }}
+        run: cargo +stable test --locked --test e2e "$E2E_TEST" -- --ignored --exact

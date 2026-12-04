@@ -1,0 +1,38 @@
+# All sections are optional. Copy to ~/.config/yamato/config.toml or use --config.
+[supervisor]
+provider = "codex"
+
+[runtime]
+provider = "herdr"
+# herdr = "/usr/local/bin/hc"
+# tmux = "/usr/bin/tmux"
+# rex = "/usr/local/bin/rex"
+# rex_socket = "/absolute/path/to/rex.sock"
+
+# [providers.codex]
+# executable = "/usr/local/bin/codex"
+
+# [projects.backend]
+# path = "~/projects/backend"
+# workspace_setup = "~/bin/setup-backend-workspace"
+# instructions = "Ask before merging. Follow the repository's development conventions."
+
+# [limits]
+# max_workers = 4
+# reconcile_seconds = 5
+# workspace_timeout_seconds = 120
+
+[workflows.independent_review]
+description = """
+Have an implementation agent verify the change. Ask an independent agent to
+review the evidence and identify remaining correctness risks.
+"""
+
+[[workflows.investigation.steps]]
+id = "collect"
+objective = "Gather evidence and reproduce the reported behavior."
+
+[[workflows.investigation.steps]]
+id = "evaluate"
+objective = "Evaluate the evidence and report likely causes."
+depends_on = ["collect"]
